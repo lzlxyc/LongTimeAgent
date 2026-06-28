@@ -98,7 +98,18 @@ class TaskWorker:
 
     async def _reclaim_loop(self, consumer_name: str):
         """周期性回收超时 pending 消息（Worker 宕机容错）+ 裁剪历史消息"""
-        logger.info(f"回收协程启动，周期 {self._reclaim_interval}s")
+        logger.info(f"回收协程启动，周期 {self._reclaim_interval}s，并发度 {self._concurrency}")
+        semaphore = asyncio.Semaphore(self._concurrency)
+
+        async def _run_with_semaphore(msg_id: str, task_id: str, payload: dict):
+            """受信号量限流的单任务执行包装，确保并发不超过 CONCURRENCY"""
+            async with semaphore:
+                try:
+                    await self._process_task(msg_id, task_id, payload)
+                except (asyncio.CancelledError, KeyboardInterrupt):
+                    raise
+                except Exception as e:
+                    logger.error(f"回收任务 {task_id} 执行异常: {e!s}")
 
         while not self._stop.is_set():
             try:
@@ -110,8 +121,15 @@ class TaskWorker:
                     pass  # 正常超时，执行回收
 
                 reclaimed = await stream_queue.reclaim_pending(consumer_name)
-                for msg_id, task_id, payload in reclaimed:
-                    await self._process_task(msg_id, task_id, payload)
+                if reclaimed:
+                    logger.info(f"本轮回收到 {len(reclaimed)} 条超时消息，开始并发执行")
+                    # 并发执行回收的任务，受 semaphore 控制并发度
+                    coros = [
+                        _run_with_semaphore(msg_id, task_id, payload)
+                        for msg_id, task_id, payload in reclaimed
+                    ]
+                    await asyncio.gather(*coros, return_exceptions=True)
+                    logger.info(f"本轮 {len(reclaimed)} 条回收任务处理完毕")
 
                 # 主动裁剪已 ACK 的历史消息，防止 Stream 内存堆积
                 await stream_queue.trim()
@@ -129,6 +147,7 @@ class TaskWorker:
     async def _process_task(self, msg_id: str, task_id: str, payload: dict):
         """处理单个任务：过期检测 → 执行业务逻辑 → 更新状态 → ACK"""
         trace_id = payload.get("trace_id", "-")
+        _should_ack = True  # 默认 ACK；服务中断时跳过，保留 pending 供重启后回收
 
         with logger.contextualize(trace_id=trace_id, task_id=task_id):
             try:
@@ -180,9 +199,17 @@ class TaskWorker:
             except Exception as e:
                 logger.error(f"任务 {task_id} 执行异常: {e!s}")
                 await task_state_mgr.set_finish(task_id, success=False, error_msg=str(e))
+            except (asyncio.CancelledError, KeyboardInterrupt):
+                # 服务被中断（Ctrl+C / kill / 容器停止）：
+                # 不 ACK、不改状态，保留 pending 消息，重启后由回收协程重新执行
+                _should_ack = False
+                logger.warning(f"任务 {task_id} 执行被中断（服务关闭），不 ACK，等待重启后回收")
+                raise
             finally:
-                # 统一 ACK；set_finish 内部已刷新 TTL，无需重复处理
-                await stream_queue.ack(msg_id)
+                # 仅在任务正常结束（含异常结束）时 ACK；
+                # 服务中断时跳过 ACK，保留 pending 供回收协程重新执行
+                if _should_ack:
+                    await stream_queue.ack(msg_id)
 
     @staticmethod
     def _extract_business_params(payload: dict) -> tuple[list[str], str]:

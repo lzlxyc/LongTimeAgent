@@ -7,7 +7,7 @@ from pydantic_settings import BaseSettings, SettingsConfigDict
 
 PROJECT_ROOT = Path(__file__).resolve().parent.parent
 ENV_DIR = PROJECT_ROOT / "envs"
-RUN_ENV = os.getenv("RUN_ENV", "dev").lower().strip()
+RUN_ENV = os.getenv("RUN_ENV", "example").lower().strip()
 ENV_FILE_PATH = ENV_DIR / f".env.{RUN_ENV}"
 
 
@@ -48,7 +48,8 @@ class TaskQueueSettings(BaseSettings):
     CONSUMER_GROUP: str = f"{RUN_ENV}:task:group"  # 消费者组名称
     PENDING_TIMEOUT_MS: int = 60 * 1000  # 消息超时阈值（毫秒），超时视为 Worker 宕机
     RECLAIM_INTERVAL_SEC: int = 10  # 回收检查周期（秒）
-    BATCH_SIZE: int = 1  # 单次消费数量（设为 1 保证公平调度）
+    BATCH_SIZE: int = 1  # 正常消费单次拉取数量（设为 1 保证多协程间公平调度）
+    RECLAIM_BATCH_SIZE: int = 100  # 回收协程单次查询 pending 消息数（需足够大以一次性发现所有超时消息）
     BLOCK_MS: int = 2 * 1000  # 阻塞等待时间（毫秒）
     CONCURRENCY: int = 4  # 每个 Worker 实例的并发协程数
     STREAM_MAXLEN: int = 10000  # Stream 最大长度（超出自动裁剪旧消息）

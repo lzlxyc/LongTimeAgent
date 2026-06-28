@@ -106,7 +106,7 @@ class RedisStreamQueue:
             groupname=self.group_name,
             min="-",
             max="+",
-            count=self._cfg.BATCH_SIZE,
+            count=self._cfg.RECLAIM_BATCH_SIZE,
         )
         if not pending:
             return []
